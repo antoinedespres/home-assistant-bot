@@ -17,7 +17,11 @@ class Settings:
         self._lock = threading.Lock()
         try:
             with open(path) as f:
-                self._overrides = json.load(f)
+                overrides = json.load(f)
+            if isinstance(overrides, dict):
+                self._overrides = overrides
+            else:
+                logger.warning("Settings file %s does not contain a JSON object, using defaults", path)
         except FileNotFoundError:
             pass
         except (OSError, ValueError):
