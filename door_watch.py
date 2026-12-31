@@ -1,11 +1,13 @@
 """Alerts when a door/window sensor stays open longer than the
-`door_open_alert_minutes` setting (0 disables it)."""
+`door_open_alert_minutes` setting (0 disables it), unless /door-notify muted
+the alert for that sensor."""
 import datetime
 import logging
 import threading
 import time
 
 from alerting import CRITICAL
+from door_notify import LEFT_OPEN, is_enabled
 
 logger = logging.getLogger("home-assistant-bot")
 
@@ -58,7 +60,11 @@ class OpenDoorWatcher:
         due = []
         with self._lock:
             for entity_id, door in self._open.items():
-                if not door["alerted"] and now - door["since"] >= threshold:
+                if (
+                    not door["alerted"]
+                    and now - door["since"] >= threshold
+                    and is_enabled(self.settings, entity_id, LEFT_OPEN)
+                ):
                     door["alerted"] = True
                     due.append((entity_id, door))
         for entity_id, door in due:

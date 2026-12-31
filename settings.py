@@ -28,7 +28,13 @@ class Settings:
             return self._overrides.get(key, self._defaults[key])
 
     def set(self, key, value):
+        self.update(key, lambda _: value)
+
+    def update(self, key, change):
+        """Saves change(current value) under the lock, so two commands
+        editing the same key cannot drop each other's edit."""
         with self._lock:
+            value = change(self._overrides.get(key, self._defaults[key]))
             overrides = {**self._overrides, key: value}
             directory = os.path.dirname(self._path)
             if directory:

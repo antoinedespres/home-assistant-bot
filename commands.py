@@ -9,6 +9,10 @@ import logging
 
 import requests
 
+from door_notify import (
+    DOOR_DEVICE_CLASSES, KINDS, LEFT_OPEN, OPEN_CLOSE, SETTING_KEY as DOOR_NOTIFY_KEY,
+    configure, is_door_sensor, is_enabled,
+)
 from door_watch import SETTING_KEY as DOOR_OPEN_MINUTES_KEY
 
 logger = logging.getLogger("home-assistant-bot")
@@ -21,13 +25,18 @@ OPTION_INTEGER = 4
 
 # Discord interaction/response types
 TYPE_APPLICATION_COMMAND = 2
+TYPE_APPLICATION_COMMAND_AUTOCOMPLETE = 4
 CALLBACK_DEFERRED_CHANNEL_MESSAGE = 5
+CALLBACK_AUTOCOMPLETE_RESULT = 8
+MAX_AUTOCOMPLETE_CHOICES = 25
 
 COLOR_INFO = 0x3498DB
 COLOR_WARN = 0xE67E22
 COLOR_ERROR = 0xE74C3C
 
 PERMISSION_MANAGE_GUILD = str(1 << 5)
+
+ON_OFF_CHOICES = [{"name": "on", "value": "on"}, {"name": "off", "value": "off"}]
 
 # Groups several raw device_classes under one /status section, in display order.
 STATUS_CATEGORIES = [
@@ -88,6 +97,34 @@ COMMANDS = [
             },
         ],
     },
+    {
+        "name": "door-notify",
+        "description": "Show or choose which notifications each door/window sensor sends",
+        "default_member_permissions": PERMISSION_MANAGE_GUILD,
+        "options": [
+            {
+                "name": "entity",
+                "description": "Door/window sensor. Omit to show the settings of every sensor",
+                "type": OPTION_STRING,
+                "required": False,
+                "autocomplete": True,
+            },
+            {
+                "name": OPEN_CLOSE,
+                "description": "Notify when it opens (🟠) and closes (🟢)",
+                "type": OPTION_STRING,
+                "required": False,
+                "choices": ON_OFF_CHOICES,
+            },
+            {
+                "name": LEFT_OPEN,
+                "description": "Alert when it stays open too long (🔴, delay set with /door-alert)",
+                "type": OPTION_STRING,
+                "required": False,
+                "choices": ON_OFF_CHOICES,
+            },
+        ],
+    },
 ]
 
 
@@ -123,6 +160,9 @@ class InteractionHandler:
     def handle(self, interaction):
         """Entry point for a Gateway INTERACTION_CREATE dispatch. Meant to be
         run in its own thread - deferring/responding does blocking HTTP."""
+        if interaction.get("type") == TYPE_APPLICATION_COMMAND_AUTOCOMPLETE:
+            self._autocomplete(interaction)
+            return
         if interaction.get("type") != TYPE_APPLICATION_COMMAND:
             return
         interaction_id = interaction["id"]
@@ -145,6 +185,25 @@ class InteractionHandler:
         if resp.status_code >= 300:
             logger.error("Failed to defer interaction: %s %s", resp.status_code, resp.text)
 
+    def _autocomplete(self, interaction):
+        """Only /door-notify's `entity` option autocompletes."""
+        options = interaction["data"].get("options", [])
+        typed = next((str(opt["value"]) for opt in options if opt.get("focused")), "").lower()
+        try:
+            doors = self._door_sensors()
+        except Exception:
+            logger.exception("Could not list door sensors for autocomplete")
+            doors = []
+        choices = [
+            {"name": f"{_friendly_name(s)} ({s['entity_id']})"[:100], "value": s["entity_id"]}
+            for s in doors
+            if typed in s["entity_id"].lower() or typed in _friendly_name(s).lower()
+        ][:MAX_AUTOCOMPLETE_CHOICES]
+        url = f"{API}/interactions/{interaction['id']}/{interaction['token']}/callback"
+        resp = requests.post(url, json={"type": CALLBACK_AUTOCOMPLETE_RESULT, "data": {"choices": choices}}, timeout=10)
+        if resp.status_code >= 300:
+            logger.error("Failed to send autocomplete choices: %s %s", resp.status_code, resp.text)
+
     def _respond(self, token, embed):
         url = f"{API}/webhooks/{self.application_id}/{token}/messages/@original"
         resp = requests.patch(url, json={"embeds": [embed]}, timeout=10)
@@ -162,6 +221,9 @@ class InteractionHandler:
             return self._cmd_history(options.get("entity_id"), options.get("hours", 24))
         if name == "door-alert":
             return self._cmd_door_alert(options.get("minutes"))
+        if name == "door-notify":
+            changes = {kind: options[kind] == "on" for kind in KINDS if kind in options}
+            return self._cmd_door_notify(options.get("entity"), changes)
         return {"title": "Unknown command", "color": COLOR_WARN}
 
     def _cmd_status(self):
@@ -257,6 +319,56 @@ class InteractionHandler:
         else:
             description = f"Alerting when a door/window stays open for more than **{minutes} min**."
         return {"title": title, "description": description, "color": COLOR_INFO}
+
+    def _door_sensors(self):
+        states = self.ha_client.fetch_states_by_device_class(DOOR_DEVICE_CLASSES)
+        doors = [s for s in states if is_door_sensor(s["entity_id"], s["attributes"].get("device_class"))]
+        return sorted(doors, key=_friendly_name)
+
+    def _cmd_door_notify(self, entity_id, changes):
+        doors = {s["entity_id"]: s for s in self._door_sensors()}
+        footer = {"text": self._left_open_delay_text()}
+        if entity_id is None:
+            if changes:
+                return {
+                    "title": "Door notifications",
+                    "description": "Pick a sensor with `entity` to change its notifications.",
+                    "color": COLOR_ERROR,
+                }
+            saved = self.settings.get(DOOR_NOTIFY_KEY)
+            lines = [self._door_notify_lines(e, s) for e, s in doors.items()]
+            lines += [self._door_notify_lines(e, None) for e in sorted(saved) if e not in doors]
+            description = "\n".join(lines)[:4096] if lines else "No door/window sensors found."
+            return {"title": "Door notifications", "description": description, "color": COLOR_INFO, "footer": footer}
+
+        if entity_id not in doors and entity_id not in self.settings.get(DOOR_NOTIFY_KEY):
+            return {
+                "title": "Door notifications",
+                "description": f"`{entity_id}` is not a door/window sensor. Pick one from the list.",
+                "color": COLOR_ERROR,
+            }
+        title = "Door notifications"
+        if changes:
+            configure(self.settings, entity_id, changes)
+            title = "Door notifications updated"
+        description = self._door_notify_lines(entity_id, doors.get(entity_id))
+        return {"title": title, "description": description, "color": COLOR_INFO, "footer": footer}
+
+    def _door_notify_lines(self, entity_id, state):
+        name = _friendly_name(state) if state else "Not found in Home Assistant"
+        open_close = _on_off(is_enabled(self.settings, entity_id, OPEN_CLOSE))
+        left_open = _on_off(is_enabled(self.settings, entity_id, LEFT_OPEN))
+        return f"**{name}** (`{entity_id}`)\nopen/close: {open_close} · left open: {left_open}"
+
+    def _left_open_delay_text(self):
+        minutes = self.settings.get(DOOR_OPEN_MINUTES_KEY)
+        if minutes <= 0:
+            return "Left-open alert disabled for every sensor (/door-alert)"
+        return f"Left-open alert after {minutes} min (/door-alert)"
+
+
+def _on_off(enabled):
+    return "🔔 on" if enabled else "🔕 off"
 
 
 def _safe_float(value):
