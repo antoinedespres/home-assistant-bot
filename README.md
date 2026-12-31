@@ -32,9 +32,10 @@ Set `DISCORD_GUILD_ID` (right-click your server icon → Copy Server ID) to enab
 - `/entities` — which entities are currently auto-discovered, grouped by device class.
 - `/battery` — battery level of every battery-powered sensor, flags anything under 20%.
 - `/history entity_id [hours]` — recent state changes for one entity (default: last 24h). Use `/entities` to find the right ID.
-- `/door-alert [minutes]`: show or set how many minutes a door/window can stay open before the 🔴 alert (0 disables it). Only visible to members with **Manage Server** by default; adjust under Server Settings → Integrations.
+- `/door-alert [minutes]`: show or set how many minutes a door/window can stay open before the 🔴 alert (0 disables it for every sensor).
+- `/door-notify [entity] [open_close:on|off] [left_open:on|off]`: per door/window sensor, turn the 🟠/🟢 open and close notifications (`open_close`) and the 🔴 left-open alert (`left_open`) on or off. `entity` autocompletes from the discovered sensors. With `entity` alone it shows that sensor's settings, with no option it lists every sensor. A sensor never configured keeps every notification, and the backfill after a reconnect skips muted ones too. Example: `/door-notify entity:binary_sensor.porte_chambre open_close:off left_open:off`.
 
-Apart from `/door-alert`, these are read-only and reuse the same `device_class` auto-discovery and history API the alerting/backfill side already uses — no entity IDs to configure, no extra HA permissions. Commands are handled over the same Discord Gateway connection used for the bot's online presence.
+`/door-alert` and `/door-notify` are only visible to members with **Manage Server** by default; adjust under Server Settings → Integrations. The rest are read-only and reuse the same `device_class` auto-discovery and history API the alerting/backfill side already uses: no entity IDs to configure, no extra HA permissions. Commands are handled over the same Discord Gateway connection used for the bot's online presence.
 
 ## CI/CD
 

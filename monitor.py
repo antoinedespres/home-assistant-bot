@@ -11,6 +11,7 @@ import os
 
 from alerting import CRITICAL, INFO, OK, WARNING, DiscordNotifier, Monitor
 from commands import InteractionHandler, fetch_application_id, register_guild_commands
+from door_notify import DOOR_DEVICE_CLASSES, OPEN_CLOSE, SETTING_KEY as DOOR_NOTIFY_KEY, is_door_sensor, is_enabled
 from door_watch import SETTING_KEY as DOOR_OPEN_MINUTES_KEY, OpenDoorWatcher, parse_timestamp
 from ha_client import HomeAssistantClient
 from presence import GatewayPresence
@@ -19,7 +20,6 @@ from settings import Settings
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("home-assistant-bot")
 
-DOOR_DEVICE_CLASSES = {"door", "opening", "window", "garage_door"}
 # Entities the alerting/backfill side actively watches and reacts to.
 RELEVANT_DEVICE_CLASSES = DOOR_DEVICE_CLASSES | {"tamper", "power"}
 # Entities shown by the read-only /status and /entities commands - a wider
@@ -41,7 +41,7 @@ def as_float(value):
         return None
 
 
-def handle_door(notifier, door_state, door_watcher, entity_id, new_state, timestamp, backfilled):
+def handle_door(notifier, settings, door_state, door_watcher, entity_id, new_state, timestamp, backfilled):
     friendly_name = new_state["attributes"].get("friendly_name", entity_id)
     is_open = new_state["state"] == "on"
     was_open = door_state.get(entity_id)
@@ -51,15 +51,13 @@ def handle_door(notifier, door_state, door_watcher, entity_id, new_state, timest
 
     if is_open:
         door_watcher.opened(entity_id, friendly_name, parse_timestamp(timestamp))
-        notifier.send_embed(
-            f"{friendly_name}: opened", "Door/window sensor opened.",
-            {"Entity": entity_id}, WARNING, timestamp=timestamp, backfilled=backfilled,
-        )
+        title, description, state = f"{friendly_name}: opened", "Door/window sensor opened.", WARNING
     else:
         door_watcher.closed(entity_id)
+        title, description, state = f"{friendly_name}: closed", "Door/window sensor closed.", OK
+    if is_enabled(settings, entity_id, OPEN_CLOSE):
         notifier.send_embed(
-            f"{friendly_name}: closed", "Door/window sensor closed.",
-            {"Entity": entity_id}, OK, timestamp=timestamp, backfilled=backfilled,
+            title, description, {"Entity": entity_id}, state, timestamp=timestamp, backfilled=backfilled,
         )
 
 
@@ -144,7 +142,7 @@ def main():
     )
 
     client = HomeAssistantClient(ha_url, ha_token, RELEVANT_DEVICE_CLASSES)
-    settings = Settings(SETTINGS_PATH, {DOOR_OPEN_MINUTES_KEY: door_open_minutes})
+    settings = Settings(SETTINGS_PATH, {DOOR_OPEN_MINUTES_KEY: door_open_minutes, DOOR_NOTIFY_KEY: {}})
 
     on_interaction = None
     if guild_id:
@@ -169,8 +167,8 @@ def main():
         device_class = new_state["attributes"].get("device_class")
         timestamp = new_state.get("last_changed")
 
-        if entity_id.startswith("binary_sensor.") and device_class in DOOR_DEVICE_CLASSES:
-            handle_door(notifier, door_state, door_watcher, entity_id, new_state, timestamp, backfilled)
+        if is_door_sensor(entity_id, device_class):
+            handle_door(notifier, settings, door_state, door_watcher, entity_id, new_state, timestamp, backfilled)
         elif entity_id.startswith("binary_sensor.") and device_class == "tamper":
             handle_tamper(notifier, tamper_state, entity_id, new_state, timestamp, backfilled)
         elif entity_id.startswith("sensor.") and device_class == "power":
